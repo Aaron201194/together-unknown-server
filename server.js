@@ -119,6 +119,21 @@ wss.on("connection", (ws) => {
         return;
       }
 
+            if (cmd === "full") {
+        // Usage: _full [optional_CODE]
+        // Returns: _full <CODE> <true|false> <count>/<MAX_PLAYERS>
+        const code = (args[0] || ws.roomCode || "").toUpperCase();
+        if (!code) {
+          ws.send("_error No room code");
+          return;
+        }
+        const members = activeRooms.get(code);
+        const count = members ? members.size : 0;
+        const isFull = count >= MAX_PLAYERS;
+        ws.send(`_full ${code} ${isFull} ${count}/${MAX_PLAYERS}`);
+        return;
+      }
+
       if (cmd === "create") {
         // Usage: _create [optional_password]
         leaveCurrentRoom(ws);
