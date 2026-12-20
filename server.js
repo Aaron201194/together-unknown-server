@@ -1,3 +1,4 @@
+const http = require("http");
 const WebSocket = require("ws");
 const fs = require("fs");
 const path = require("path");
@@ -28,8 +29,14 @@ function makeCode(len = 6) {
   return out;
 }
 
-const wss = new WebSocket.Server({ port: PORT });
-// Active sockets grouped by room code: { CODE: Set<ws> }
+// HTTP server so Render health checks return 200 OK
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { "Content-Type": "text/plain" });
+  res.end("Room WebSocket Server is running.");
+});
+
+// Attach WebSocket server to the HTTP server
+const wss = new WebSocket.Server({ server });
 const activeRooms = new Map();
 
 function broadcast(code, payload, excludeWs = null) {
@@ -77,7 +84,6 @@ wss.on("connection", (ws) => {
       }
 
       if (cmd === "create") {
-        // Usage: _create [optional_password]
         leaveCurrentRoom(ws);
         let code = makeCode();
         while (savedRooms[code]) code = makeCode();
@@ -98,7 +104,6 @@ wss.on("connection", (ws) => {
       }
 
       if (cmd === "join") {
-        // Usage: _join <CODE> [optional_password]
         const code = (args[0] || "").toUpperCase();
         const password = args[1] || "";
         const room = savedRooms[code];
@@ -129,7 +134,6 @@ wss.on("connection", (ws) => {
       }
 
       if (cmd === "delete") {
-        // Usage: _delete <CODE> (removes from rooms.json)
         const code = (args[0] || ws.roomCode || "").toUpperCase();
         if (savedRooms[code]) {
           delete savedRooms[code];
@@ -170,4 +174,6 @@ setInterval(() => {
   }
 }, 30000);
 
-console.log(`Server listening on ws://localhost:${PORT}`);
+server.listen(PORT, "0.0.0.0", () => {
+  console.log(`Server listening on port ${PORT}`);
+});
