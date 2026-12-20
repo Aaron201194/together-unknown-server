@@ -4,9 +4,9 @@ const fs = require("fs");
 const path = require("path");
 
 const PORT = process.env.PORT || 8080;
+const MAX_PLAYERS = 4;
 const ROOMS_FILE = path.join(__dirname, "rooms.json");
 
-// Load saved rooms from JSON (or start empty)
 let savedRooms = {};
 if (fs.existsSync(ROOMS_FILE)) {
   try {
@@ -29,43 +29,75 @@ function makeCode(len = 6) {
   return out;
 }
 
-// HTTP server so Render health checks return 200 OK
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain" });
-  res.end("Room WebSocket Server is running.");
+  res.end("4-Player Room WebSocket Server is running.");
 });
 
-// Attach WebSocket server to the HTTP server
 const wss = new WebSocket.Server({ server });
+// Active sockets by room code: Map<code, Map<slotNumber(1-4), ws>>
 const activeRooms = new Map();
 
 function broadcast(code, payload, excludeWs = null) {
   const members = activeRooms.get(code);
   if (!members) return;
-  for (const client of members) {
+  for (const client of members.values()) {
     if (client !== excludeWs && client.readyState === WebSocket.OPEN) {
       client.send(payload);
     }
   }
 }
 
+function getRoomRoster(code) {
+  const members = activeRooms.get(code);
+  const roster = {};
+  if (!members) return roster;
+  for (const [slot, client] of members.entries()) {
+    roster[slot] = {
+      slot,
+      name: client.username,
+      ...client.state,
+    };
+  }
+  return roster;
+}
+
+function broadcastRoster(code) {
+  const roster = getRoomRoster(code);
+  const count = Object.keys(roster).length;
+  broadcast(code, `_players ${count} ${JSON.stringify(roster)}`);
+}
+
+function getOpenSlot(code) {
+  const members = activeRooms.get(code);
+  for (let i = 1; i <= MAX_PLAYERS; i++) {
+    if (!members || !members.has(i)) return i;
+  }
+  return null;
+}
+
 function leaveCurrentRoom(ws) {
   const code = ws.roomCode;
   if (!code) return;
   const members = activeRooms.get(code);
-  if (members) {
-    members.delete(ws);
+  if (members && ws.slot) {
+    members.delete(ws.slot);
     if (members.size === 0) activeRooms.delete(code);
   }
-  broadcast(code, `_left ${ws.username}`);
+  const leftSlot = ws.slot;
+  const leftName = ws.username;
   ws.roomCode = null;
+  ws.slot = null;
+  broadcast(code, `_left ${leftSlot} ${leftName}`);
+  broadcastRoster(code);
 }
 
 wss.on("connection", (ws) => {
   ws.username = "Player";
   ws.roomCode = null;
+  ws.slot = null;
+  ws.state = { x: 0, y: 0, costume: "", skin: "", dir: 90 };
 
-  // Heartbeat keep-alive
   ws.isAlive = true;
   ws.on("pong", () => (ws.isAlive = true));
 
@@ -75,15 +107,20 @@ wss.on("connection", (ws) => {
 
     // ─── COMMANDS (start with "_") ───
     if (msg.startsWith("_")) {
-      const [cmd, ...args] = msg.slice(1).split(" ");
+      const spaceIdx = msg.indexOf(" ");
+      const cmd = spaceIdx === -1 ? msg.slice(1) : msg.slice(1, spaceIdx);
+      const rest = spaceIdx === -1 ? "" : msg.slice(spaceIdx + 1).trim();
+      const args = rest ? rest.split(/\s+/) : [];
 
       if (cmd === "name") {
-        ws.username = args.join(" ") || "Player";
+        ws.username = rest || "Player";
         ws.send(`_ok name ${ws.username}`);
+        if (ws.roomCode) broadcastRoster(ws.roomCode);
         return;
       }
 
       if (cmd === "create") {
+        // Usage: _create [optional_password]
         leaveCurrentRoom(ws);
         let code = makeCode();
         while (savedRooms[code]) code = makeCode();
@@ -93,17 +130,24 @@ wss.on("connection", (ws) => {
           code,
           password,
           host: ws.username,
+          maxPlayers: MAX_PLAYERS,
           createdAt: new Date().toISOString(),
         };
         saveRoomsToDisk();
 
-        activeRooms.set(code, new Set([ws]));
+        const members = new Map();
+        members.set(1, ws);
+        activeRooms.set(code, members);
         ws.roomCode = code;
-        ws.send(`_created ${code}`);
+        ws.slot = 1;
+
+        ws.send(`_created ${code} 1`);
+        broadcastRoster(code);
         return;
       }
 
       if (cmd === "join") {
+        // Usage: _join <CODE> [optional_password]
         const code = (args[0] || "").toUpperCase();
         const password = args[1] || "";
         const room = savedRooms[code];
@@ -117,13 +161,51 @@ wss.on("connection", (ws) => {
           return;
         }
 
-        leaveCurrentRoom(ws);
-        if (!activeRooms.has(code)) activeRooms.set(code, new Set());
-        activeRooms.get(code).add(ws);
-        ws.roomCode = code;
+        const slot = getOpenSlot(code);
+        if (!slot) {
+          ws.send(`_error Room ${code} is full (4/4)`);
+          return;
+        }
 
-        ws.send(`_joined ${code}`);
-        broadcast(code, `_playerjoined ${ws.username}`, ws);
+        leaveCurrentRoom(ws);
+        if (!activeRooms.has(code)) activeRooms.set(code, new Map());
+        activeRooms.get(code).set(slot, ws);
+        ws.roomCode = code;
+        ws.slot = slot;
+
+        ws.send(`_joined ${code} ${slot}`);
+        broadcast(code, `_playerjoined ${slot} ${ws.username}`, ws);
+        broadcastRoster(code);
+        return;
+      }
+
+      if (cmd === "state") {
+        // Usage: _state {"x":10,"y":20,"costume":"idle1","skin":"default","dir":90}
+        if (!ws.roomCode || !ws.slot) return;
+        try {
+          const patch = JSON.parse(rest);
+          ws.state = { ...ws.state, ...patch };
+          broadcast(
+            ws.roomCode,
+            `_update ${ws.slot} ${JSON.stringify(ws.state)}`,
+            ws
+          );
+        } catch {
+          ws.send("_error Invalid state JSON");
+        }
+        return;
+      }
+
+      if (cmd === "players") {
+        // Usage: _players [optional_room_code]
+        const code = (args[0] || ws.roomCode || "").toUpperCase();
+        if (!code) {
+          ws.send("_error No room code");
+          return;
+        }
+        const roster = getRoomRoster(code);
+        const count = Object.keys(roster).length;
+        ws.send(`_players ${count} ${JSON.stringify(roster)}`);
         return;
       }
 
@@ -165,7 +247,6 @@ wss.on("connection", (ws) => {
   ws.on("close", () => leaveCurrentRoom(ws));
 });
 
-// Ping every 30s to drop dead connections
 setInterval(() => {
   for (const ws of wss.clients) {
     if (!ws.isAlive) return ws.terminate();
